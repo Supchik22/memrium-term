@@ -8,6 +8,7 @@
 mod fonts;
 mod keys;
 mod peek;
+mod settings;
 mod tab;
 mod theme;
 
@@ -31,7 +32,10 @@ use std::time::{Duration, Instant};
 use peek::{Hit, Peek};
 use tab::{AppEvent, Tab};
 
+/// the tab row: the tabs and the "+" button
 const TOOLBAR: f32 = 34.0;
+/// the header bar above it (the window's buttons and the menus) when the menus are in the window
+const HEADER: f32 = 38.0;
 /// the cursor's spring: stiff enough to keep up with typing, loose enough to overshoot a little
 const CURSOR_K: f32 = 650.0;
 const CURSOR_ZETA: f32 = 0.7;
@@ -43,7 +47,6 @@ const SLIDE_MAX: f32 = 4.0;
 const PAD_X: f32 = 12.0;
 const PAD_TOP: f32 = 6.0;
 const PAD_BOTTOM: f32 = 10.0;
-const FONT_PX: f32 = 13.0;
 const UI_PX: f32 = 12.5;
 const TITLE_PX: f32 = 14.0;
 const RADIUS: f32 = 18.0;
@@ -51,29 +54,45 @@ const RADIUS: f32 = 18.0;
 const DEFAULT_COLS: f32 = 80.0;
 const DEFAULT_ROWS: f32 = 25.0;
 /// default body opacity (override with MEMRIUM_TERM_OPACITY, 0.3..1.0): lower lets the blurred desktop through
-const DEFAULT_ALPHA: f32 = 0.94;
-const SEL_BG: Rgb = [0x2c, 0x62, 0xb8];
+/// the choices of the View > Opacity menu
+const OPACITIES: [(&str, f32); 5] = [("100%", 1.0), ("94%", 0.94), ("85%", 0.85), ("75%", 0.75), ("60%", 0.60)];
 const BTN_LEFT: u32 = 0x110;
 const BTN_MIDDLE: u32 = 0x112;
 
 // ------------------------------------------------------------------ layout (logical px)
 
-fn plus_rect(w: f32) -> (f32, f32, f32, f32) {
-    (w - 12.0 - 26.0, (TOOLBAR - 26.0) / 2.0, 26.0, 26.0)
+/// Where the tab row sits: `top` is the header bar's height above it, `room` what the window's buttons take at the left and
+/// at the right (`chrome::button_room`).
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+struct Bar {
+    top: f32,
+    room: [f32; 2],
 }
 
-fn tab_rects(w: f32, n: usize) -> Vec<(f32, f32, f32, f32)> {
-    if n < 2 {
-        return Vec::new();
+impl Bar {
+    /// the first y of the terminal's own rows
+    fn end(&self) -> f32 {
+        self.top + TOOLBAR
     }
-    let (x0, gap) = (92.0, 6.0);
-    let avail = w - 52.0 - x0;
-    let tw = ((avail - gap * (n as f32 - 1.0)) / n as f32).clamp(70.0, 210.0);
-    (0..n).map(|i| (x0 + i as f32 * (tw + gap), (TOOLBAR - 24.0) / 2.0, tw, 24.0)).collect()
-}
 
-fn light_center(i: usize) -> (f32, f32) {
-    (16.0 + i as f32 * 23.0, TOOLBAR / 2.0)
+    /// where the tabs start (right of the window's buttons when they sit at the left)
+    fn x0(&self) -> f32 {
+        if self.room[0] > 0.0 { self.room[0] } else { 12.0 }
+    }
+
+    fn plus_rect(&self, w: f32) -> (f32, f32, f32, f32) {
+        (w - self.room[1] - 12.0 - 26.0, self.top + (TOOLBAR - 26.0) / 2.0, 26.0, 26.0)
+    }
+
+    fn tab_rects(&self, w: f32, n: usize) -> Vec<(f32, f32, f32, f32)> {
+        if n < 2 {
+            return Vec::new();
+        }
+        let (x0, gap) = (self.x0(), 6.0);
+        let avail = w - self.room[1] - 52.0 - x0;
+        let tw = ((avail - gap * (n as f32 - 1.0)) / n as f32).clamp(70.0, 210.0);
+        (0..n).map(|i| (x0 + i as f32 * (tw + gap), self.top + (TOOLBAR - 24.0) / 2.0, tw, 24.0)).collect()
+    }
 }
 
 fn inside(p: (f32, f32), r: (f32, f32, f32, f32)) -> bool {
@@ -83,7 +102,6 @@ fn inside(p: (f32, f32), r: (f32, f32, f32, f32)) -> bool {
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Hover {
     None,
-    Lights,
     Tab(usize),
     TabClose(usize),
     Plus,
@@ -125,6 +143,9 @@ struct Term {
     scroll_acc: f64,
 
     alpha: f32,
+    /// where the tab row sits (the header bar above it, the room of the window's buttons) and the saved settings
+    bar: Bar,
+    settings: settings::Settings,
     /// requests for the runtime, handed over after each event: a new title, the window to be dragged, the clipboard
     want_title: Option<String>,
     want_drag: bool,
@@ -177,14 +198,14 @@ impl Term {
     // ---- geometry
 
     fn cell(&mut self) -> (f32, f32, f32) {
-        self.fonts.cell_metrics(FONT_PX * self.scale)
+        self.fonts.cell_metrics(theme::font_px() * self.scale)
     }
 
     fn grid_dims(&mut self) -> (usize, usize) {
         let s = self.scale;
         let (cw, ch, _) = self.cell();
         let usable_w = self.width as f32 * s - 2.0 * PAD_X * s;
-        let usable_h = self.height as f32 * s - (TOOLBAR + PAD_TOP + PAD_BOTTOM) * s;
+        let usable_h = self.height as f32 * s - (self.bar.end() + PAD_TOP + PAD_BOTTOM) * s;
         (((usable_w / cw) as usize).max(2), ((usable_h / ch) as usize).max(1))
     }
 
@@ -268,9 +289,9 @@ impl Term {
                     TermEvent::ClipboardStore(_, text) => self.set_clipboard(text, self.last_key_serial),
                     TermEvent::ColorRequest(i, f) => {
                         let c = if i == 256 {
-                            theme::FG
+                            theme::fg()
                         } else if i == 257 {
-                            theme::BG
+                            theme::bg()
                         } else {
                             theme::resolve(Color::Indexed(i as u8), &Default::default())
                         };
@@ -342,6 +363,10 @@ impl Term {
                     let i = self.active;
                     return self.close_tab(i);
                 }
+                // the text size (Ctrl+Shift+plus / minus / 0)
+                Keysym::plus | Keysym::equal | Keysym::KP_Add => return self.zoom(1.0),
+                Keysym::minus | Keysym::underscore | Keysym::KP_Subtract => return self.zoom(-1.0),
+                Keysym::_0 | Keysym::parenright | Keysym::KP_0 => return self.zoom(0.0),
                 _ => {}
             }
         }
@@ -375,19 +400,14 @@ impl Term {
 
     fn hover_at(&self, p: (f32, f32)) -> Hover {
         let w = self.width as f32;
-        if p.1 > TOOLBAR {
+        // (the header bar and the window's buttons are the toolkit's, not this program's)
+        if p.1 > self.bar.end() || p.1 < self.bar.top {
             return Hover::None;
         }
-        if (0..3).any(|i| {
-            let c = light_center(i);
-            (p.0 - c.0).hypot(p.1 - c.1) <= 9.0
-        }) {
-            return Hover::Lights;
-        }
-        if inside(p, plus_rect(w)) {
+        if inside(p, self.bar.plus_rect(w)) {
             return Hover::Plus;
         }
-        for (i, r) in tab_rects(w, self.tabs.len()).into_iter().enumerate() {
+        for (i, r) in self.bar.tab_rects(w, self.tabs.len()).into_iter().enumerate() {
             if inside(p, r) {
                 return if p.0 < r.0 + 26.0 { Hover::TabClose(i) } else { Hover::Tab(i) };
             }
@@ -401,7 +421,7 @@ impl Term {
         let (cw, ch, _) = self.cell();
         let (cols, rows) = self.grid_dims();
         let x = p.0 * s - PAD_X * s;
-        let y = p.1 * s - (TOOLBAR + PAD_TOP) * s;
+        let y = p.1 * s - (self.bar.end() + PAD_TOP) * s;
         if y < 0.0 {
             return None;
         }
@@ -432,17 +452,11 @@ impl Term {
 
     fn press(&mut self, button: u32, serial: u32) {
         let p = self.mouse;
-        if p.1 <= TOOLBAR {
+        if p.1 <= self.bar.end() {
             if button != BTN_LEFT {
                 return;
             }
             match self.hover_at(p) {
-                Hover::Lights => {
-                    // only the red light is wired up: it closes the window
-                    if (p.0 - light_center(0).0).abs() <= 9.0 {
-                        self.exit = true;
-                    }
-                }
                 Hover::Plus => self.new_tab(),
                 Hover::Tab(i) => {
                     self.active = i;
@@ -541,7 +555,7 @@ impl Term {
             self.hover = h;
             self.schedule();
         }
-        if p.1 <= TOOLBAR {
+        if p.1 <= self.bar.end() {
             if self.peek_hit.take().is_some() {
                 self.schedule();
             }
@@ -581,7 +595,7 @@ impl Term {
 
     fn scroll(&mut self, absolute: f64, discrete: i32) {
         self.peek_hit = None;
-        let lines = if discrete != 0 { discrete as f64 } else { absolute / (FONT_PX as f64 * 1.3) };
+        let lines = if discrete != 0 { discrete as f64 } else { absolute / (theme::font_px() as f64 * 1.3) };
         self.scroll_acc += lines;
         let n = self.scroll_acc.trunc() as i32;
         if n == 0 {
@@ -611,7 +625,7 @@ impl Term {
             drop(term);
             if moved != 0 {
                 // the text jumps to its new place at once (no glide); the cursor goes along
-                let ch = self.fonts.cell_metrics(FONT_PX * self.scale).1;
+                let ch = self.fonts.cell_metrics(theme::font_px() * self.scale).1;
                 self.cur_y.x += moved as f32 * ch / self.scale;
             }
         }
@@ -622,6 +636,26 @@ impl Term {
 
     fn schedule(&mut self) {
         self.dirty = true;
+    }
+
+    /// The text one step bigger (`1`), smaller (`-1`) or at its normal size (`0`).
+    fn zoom(&mut self, step: f32) {
+        let px = if step == 0.0 { theme::FONT_DEFAULT } else { theme::font_px() + step };
+        self.settings.font_px = px.clamp(theme::FONT_MIN, theme::FONT_MAX);
+        self.apply_settings();
+    }
+
+    /// Put the settings in force (colours, text size, opacity), repaint everything and keep them for the next start.
+    fn apply_settings(&mut self) {
+        theme::set_scheme(&self.settings.scheme);
+        theme::set_font_px(self.settings.font_px);
+        self.alpha = self.settings.opacity.clamp(0.3, 1.0);
+        // every band and the cursor picture were made from the old colours and cell size
+        self.layout = None;
+        self.cur_pic = None;
+        self.cur_seen = None;
+        self.relayout();
+        self.settings.save();
     }
 
     /// The picture path at a cell of the text, when there is one that names an existing picture. A path the shell
@@ -676,12 +710,36 @@ impl Term {
     }
 
     /// The underline of a picture path under the pointer and, after a moment, the preview beside it.
+    /// The window's buttons and the menus over the toolbar picture: the header bar's row, or the tab row's when the
+    /// desktop's menu bar has the menus. Drawn with the scheme's ink, since the strip is dark or light by the scheme.
+    fn draw_header(&mut self, ui: &mut chebrium::ui::Ui<'_>, size: [f32; 2], host: &mut Host) {
+        let (ink, dark) = (ui.ink, ui.dark);
+        let light = theme::scheme().light;
+        ui.dark = !light;
+        ui.ink = if light { [0.12; 3] } else { [0.95; 3] };
+        if self.bar.top > 0.0 {
+            let left = self.bar.x0();
+            let avail = (size[0] - self.bar.room[1] - left - 12.0).max(0.0);
+            let menus = app::App::menus(self);
+            let w = chebrium::chrome::header_menus(ui, host, &menus, left, self.bar.top / 2.0, avail);
+            let used = ui.hit([left, 0.0, w, self.bar.top]);
+            chebrium::chrome::integrated(ui, host, size, self.bar.top, used);
+        } else {
+            // (this also closes a menu left open when the header row went away)
+            chebrium::chrome::header_menus(ui, host, &[], 0.0, 0.0, 0.0);
+            chebrium::chrome::controls(ui, host, 0.0, size[0], TOOLBAR / 2.0, 1.0);
+        }
+        ui.ink = ink;
+        ui.dark = dark;
+    }
+
     fn draw_peek(&mut self, ui: &mut chebrium::ui::Ui<'_>, host: &mut Host) {
         let Some(hit) = self.peek_hit.clone() else { return };
         let s = self.scale;
         let (cw, ch, _) = self.cell();
         let (cw, ch) = (cw / s, ch / s);
-        let row_y = |r: i32| TOOLBAR + PAD_TOP + r as f32 * ch;
+        let end = self.bar.end();
+        let row_y = |r: i32| end + PAD_TOP + r as f32 * ch;
         let accent = ui.accent;
         for &(r, c0, c1) in &hit.spans {
             let (x0, w) = (PAD_X + c0 as f32 * cw, (c1 - c0) as f32 * cw);
@@ -711,7 +769,7 @@ impl Term {
         let (cw_card, ch_card) = (pw.max(cap_w) + 20.0, 10.0 + ph + 8.0 + 15.0 + 14.0 + 15.0 + 8.0);
         let x = (PAD_X + c0 as f32 * cw).min(win_w - cw_card - 8.0).max(8.0);
         let below = row_y(r) + ch + 8.0;
-        let y = if below + ch_card <= win_h - 8.0 { below } else { (row_y(r) - 8.0 - ch_card).max(TOOLBAR + 4.0) };
+        let y = if below + ch_card <= win_h - 8.0 { below } else { (row_y(r) - 8.0 - ch_card).max(end + 4.0) };
         let card = [x, y, cw_card, ch_card];
         let (ink, dark) = (ui.ink, ui.dark);
         ui.ink = [1.0; 3];
@@ -740,12 +798,12 @@ impl Term {
         let s = self.scale;
         let (cols, rows) = self.grid_dims();
         let (pw, ph) = ((self.width as f32 * s).round() as usize, (self.height as f32 * s).round() as usize);
-        let (_, ch, _) = self.fonts.cell_metrics(FONT_PX * s);
+        let (_, ch, _) = self.fonts.cell_metrics(theme::font_px() * s);
         let layout = (pw, ph, cols, rows, s.to_bits(), self.alpha.to_bits());
         if self.layout != Some(layout) || self.buf.len() != pw * ph * 4 {
             self.layout = Some(layout);
             self.buf = vec![0; pw * ph * 4];
-            let oy = (TOOLBAR + PAD_TOP) * s;
+            let oy = (self.bar.end() + PAD_TOP) * s;
             let mut edges = vec![0i32];
             edges.push(oy.round() as i32);
             for r in 1..=rows {
@@ -757,7 +815,7 @@ impl Term {
             }
             self.bands = edges.windows(2).map(|e| Band { y0: e[0], y1: e[1], hash: u64::MAX, pic: None }).collect();
         }
-        let view = View { w: self.width as f32, s, activated: self.activated, hover: self.hover, alpha: self.alpha, cols, rows };
+        let view = View { w: self.width as f32, s, activated: self.activated, hover: self.hover, alpha: self.alpha, cols, rows, bar: self.bar };
         let mut chrome = Fnv::new();
         chrome.write(format!("{:?}|{}|{}|{}|{}|{}", self.hover, self.activated, self.active, cols, rows, self.tabs.len()).as_bytes());
         for t in &self.tabs {
@@ -782,12 +840,12 @@ impl Term {
             {
                 let mut cv = Canvas::new(&mut self.buf, pw, ph);
                 cv.set_clip([0, y0, pw as i32, y1]);
-                cv.clear_rect([0, y0, pw as i32, y1], theme::BG, self.alpha);
+                cv.clear_rect([0, y0, pw as i32, y1], theme::bg(), self.alpha);
                 if i == 0 {
                     paint_chrome(&mut cv, &mut self.fonts, &mut self.icons, &self.tabs, self.active, &view);
                 } else if i <= rows {
                     if let Some(tab) = self.tabs.get(self.active) {
-                        paint_grid(&mut cv, &mut self.fonts, tab, &view, Some(i as i32 - 1), (TOOLBAR + PAD_TOP) * s);
+                        paint_grid(&mut cv, &mut self.fonts, tab, &view, Some(i as i32 - 1), (self.bar.end() + PAD_TOP) * s);
                     }
                 }
                 window_edge(&mut cv, y0, y1, s);
@@ -838,8 +896,8 @@ impl Term {
         let s = self.scale;
         let pw = (self.width as f32 * s).round() as usize;
         let hrow = ch.round().max(1.0) as usize;
-        let oy = (TOOLBAR + PAD_TOP) * s;
-        let view = View { w: self.width as f32, s, activated: self.activated, hover: self.hover, alpha: self.alpha, cols: self.grid_dims().0, rows };
+        let oy = (self.bar.end() + PAD_TOP) * s;
+        let view = View { w: self.width as f32, s, activated: self.activated, hover: self.hover, alpha: self.alpha, cols: self.grid_dims().0, rows, bar: self.bar };
         let Some(tab) = self.tabs.get(self.active) else { return };
         for j in 1..=(self.slide.x.abs().ceil() as i32) {
             // the text lags upwards (negative): rows come in from below, else from above
@@ -847,7 +905,7 @@ impl Term {
             let mut buf = vec![0u8; pw * hrow * 4];
             {
                 let mut cv = Canvas::new(&mut buf, pw, hrow);
-                cv.clear_rect([0, 0, pw as i32, hrow as i32], theme::BG, self.alpha);
+                cv.clear_rect([0, 0, pw as i32, hrow as i32], theme::bg(), self.alpha);
                 paint_grid(&mut cv, &mut self.fonts, tab, &view, Some(r), oy + r as f32 * ch);
             }
             let pic = Arc::new(Pic::from_bgra_window(pw as u32, hrow as u32, buf));
@@ -860,7 +918,7 @@ impl Term {
     fn draw_cursor(&mut self, ui: &mut chebrium::ui::Ui<'_>, dt: f32, host: &mut Host) {
         let s = self.scale;
         let (cols, rows) = self.grid_dims();
-        let view = View { w: self.width as f32, s, activated: self.activated, hover: self.hover, alpha: self.alpha, cols, rows };
+        let view = View { w: self.width as f32, s, activated: self.activated, hover: self.hover, alpha: self.alpha, cols, rows, bar: self.bar };
         let cur = match self.tabs.get(self.active) {
             Some(tab) => cursor_cell(tab, &view, &mut self.fonts),
             None => None,
@@ -870,7 +928,7 @@ impl Term {
             return;
         };
         let (tx, ty) = (cur.x / s, cur.y / s);
-        let ch = self.fonts.cell_metrics(FONT_PX * s).1;
+        let ch = self.fonts.cell_metrics(theme::font_px() * s).1;
         // a new tab, a new layout or a cursor that was hidden: no gliding from where it used to be
         let seen = Some((self.active, self.layout));
         if self.cur_seen != seen {
@@ -934,9 +992,23 @@ impl Term {
 
 impl app::App for Term {
     fn menus(&self) -> Vec<Menu> {
+        let st = &self.settings;
+        let schemes = theme::SCHEMES.iter().enumerate().map(|(i, sc)| Item::new(100 + i as u32, sc.name).checked(sc.name == st.scheme)).collect();
+        let opacity = OPACITIES.iter().enumerate().map(|(i, (label, v))| Item::new(200 + i as u32, *label).checked((st.opacity - v).abs() < 0.01)).collect();
         vec![
             Menu::new("File", vec![Item::new(1, "New Tab").key("Ctrl+Shift+T"), Item::new(2, "Close Tab").key("Ctrl+Shift+W").enabled(!self.tabs.is_empty())]),
             Menu::new("Edit", vec![Item::new(10, "Copy").key("Ctrl+Shift+C"), Item::new(11, "Paste").key("Ctrl+Shift+V")]),
+            Menu::new(
+                "View",
+                vec![
+                    Item::new(20, "Bigger Text").key("Ctrl+Shift++"),
+                    Item::new(21, "Smaller Text").key("Ctrl+Shift+-"),
+                    Item::new(22, "Actual Size").key("Ctrl+Shift+0"),
+                    Item::sep(),
+                    Item::parent("Colour Scheme", schemes),
+                    Item::parent("Opacity", opacity),
+                ],
+            ),
         ]
     }
 
@@ -946,6 +1018,21 @@ impl app::App for Term {
             2 => self.close_tab(self.active),
             10 => self.copy_selection(),
             11 => self.paste(),
+            20 => self.zoom(1.0),
+            21 => self.zoom(-1.0),
+            22 => self.zoom(0.0),
+            100..=199 => {
+                if let Some(sc) = theme::SCHEMES.get((id - 100) as usize) {
+                    self.settings.scheme = sc.name.to_string();
+                    self.apply_settings();
+                }
+            }
+            200..=299 => {
+                if let Some((_, v)) = OPACITIES.get((id - 200) as usize) {
+                    self.settings.opacity = *v;
+                    self.apply_settings();
+                }
+            }
             _ => return,
         }
         host.redraw = true;
@@ -978,6 +1065,12 @@ impl app::App for Term {
     fn raw_pointer(&mut self, event: &PointerEvt, mods: &Modifiers, host: &mut Host) -> bool {
         self.mods = *mods;
         let p = (event.pos[0], event.pos[1]);
+        // a press in the header bar or on the window's buttons is the toolkit's (the menus, the buttons, dragging the window)
+        let in_header = p.1 < self.bar.top;
+        let in_buttons = p.1 <= self.bar.end() && (p.0 < self.bar.room[0] || p.0 > self.width as f32 - self.bar.room[1]);
+        if (in_header || in_buttons) && matches!(event.kind, PointerKind::Press { .. } | PointerKind::Release { .. }) {
+            return false;
+        }
         let on_bar = self.bar_track.is_some_and(|t| chebrium::ui::inside(event.pos, t));
         // moves also go to the widgets (the scrollbar lights up under the pointer); a press on the bar and its release
         // are the scrollbar's alone
@@ -1032,6 +1125,14 @@ impl app::App for Term {
 
     fn draw(&mut self, ui: &mut chebrium::ui::Ui<'_>, size: [f32; 2], host: &mut Host) {
         let (w, h, s) = (size[0] as u32, size[1] as u32, host.scale.max(1.0));
+        // the header bar is a row of its own when the menus are in the window (the desktop has no bar for them), and the
+        // window's buttons take room at the left or the right as the desktop draws them
+        let bar = Bar { top: if host.menu_bar { 0.0 } else { HEADER }, room: chebrium::chrome::button_room(host) };
+        if bar != self.bar {
+            self.bar = bar;
+            self.layout = None;
+            self.configured = false;
+        }
         if !self.configured || (w, h, s) != (self.width, self.height, self.scale) {
             self.configured = true;
             self.width = w;
@@ -1049,7 +1150,7 @@ impl app::App for Term {
         }
         self.slide.update(ui.dt().clamp(0.0, 0.05));
         let rows = self.grid_dims().1;
-        let ch = self.fonts.cell_metrics(FONT_PX * self.scale).1;
+        let ch = self.fonts.cell_metrics(theme::font_px() * self.scale).1;
         let shift = self.slide.x * ch / self.scale;
         for i in 0..self.bands.len() {
             let b = &self.bands[i];
@@ -1076,6 +1177,7 @@ impl app::App for Term {
             }
         }
         self.draw_peek(ui, host);
+        self.draw_header(ui, size, host);
         if !self.slide.at_rest() {
             host.redraw = true;
         }
@@ -1093,6 +1195,7 @@ struct View {
     alpha: f32,
     cols: usize,
     rows: usize,
+    bar: Bar,
 }
 
 /// A path for the shell: plain when it is safe, else in single quotes.
@@ -1146,84 +1249,74 @@ impl Icons {
     }
 }
 
-/// The toolbar band: the strip, the traffic lights, the tabs and the "+" button.
+/// The toolbar band: the header bar (when it is a row of its own), the strip, the tabs and the "+" button. The window's
+/// buttons and the menus are the toolkit's, drawn over this picture.
 fn paint_chrome(cv: &mut Canvas, fonts: &mut Fonts, icons: &mut Icons, tabs: &[Tab], active: usize, v: &View) {
     let s = v.s;
     let pw = cv.w as i32;
+    let light = theme::scheme().light;
+    // washes on the strip: white on a dark scheme, black on a light one
+    let wash: Rgb = if light { [0, 0, 0] } else { [255, 255, 255] };
+    let wk = if light { 0.6 } else { 1.0 };
+    let (top, bar_h) = ((v.bar.top * s) as i32, (v.bar.end() * s) as i32);
 
-    // titlebar: a slightly lighter strip, like Terminal.app
-    let tb = (TOOLBAR * s) as i32;
+    // the strip: a slightly lighter band, like Terminal.app (a light scheme gets a light one)
     let bar_alpha = (v.alpha + 0.04).min(1.0);
-    for y in 0..tb {
-        let t = y as f32 / tb as f32;
-        cv.fill_rect(0, y, pw, y + 1, lerp3([0x3c, 0x3c, 0x3e], [0x2b, 0x2b, 0x2d], t), bar_alpha);
+    let (c0, c1): (Rgb, Rgb) = if light { ([0xee, 0xee, 0xf0], [0xe2, 0xe2, 0xe6]) } else { ([0x3c, 0x3c, 0x3e], [0x2b, 0x2b, 0x2d]) };
+    for y in 0..bar_h {
+        let t = y as f32 / bar_h as f32;
+        cv.fill_rect(0, y, pw, y + 1, lerp3(c0, c1, t), bar_alpha);
     }
-    cv.fill_rect(0, tb, pw, tb + (s as i32).max(1), [0, 0, 0], 0.6);
+    // the header bar is a band of its own: a touch lighter, a hairline under it
+    if top > 0 {
+        cv.fill_rect(0, 0, pw, top, wash, if light { 0.03 } else { 0.05 });
+        cv.fill_rect(0, top - (s as i32).max(1), pw, top, wash, 0.10 * wk);
+    }
+    cv.fill_rect(0, bar_h, pw, bar_h + (s as i32).max(1), [0, 0, 0], if light { 0.18 } else { 0.6 });
 
     // ---- chrome
     let ui_px = UI_PX * s;
-    let base = (TOOLBAR / 2.0 + 4.5) * s;
-    // traffic lights (grey when the window is not active, like macOS)
-    let colors: [Rgb; 3] = if v.activated { [[0xff, 0x5f, 0x57], [0xfe, 0xbc, 0x2e], [0x28, 0xc8, 0x40]] } else { [[0x5c, 0x5c, 0x60]; 3] };
-    for i in 0..3 {
-        let (cx, cy) = light_center(i);
-        cv.fill_circle(cx * s, cy * s, 7.0 * s, colors[i], 1.0);
-        cv.stroke_round_rect((cx - 7.0) * s, (cy - 7.0) * s, 14.0 * s, 14.0 * s, 7.0 * s, s.max(1.0), [0, 0, 0], 0.22);
-        if v.hover == Hover::Lights && v.activated {
-            let g = [0x4a, 0x10, 0x10];
-            let (x, y, k) = (cx * s, cy * s, 2.7 * s);
-            match i {
-                0 => {
-                    cv.line(x - k, y - k, x + k, y + k, 1.3 * s, g, 0.75);
-                    cv.line(x - k, y + k, x + k, y - k, 1.3 * s, g, 0.75);
-                }
-                1 => cv.line(x - 3.0 * s, y, x + 3.0 * s, y, 1.3 * s, g, 0.75),
-                _ => {
-                    cv.line(x - k, y + k, x + k, y - k, 1.3 * s, g, 0.75);
-                    cv.fill_rect((x - k) as i32, (y - k) as i32, (x - k + 3.0 * s) as i32, (y - k + 1.2 * s) as i32, g, 0.75);
-                }
-            }
-        }
-    }
+    let base = ((v.bar.top + TOOLBAR / 2.0) + 4.5) * s;
+    let bx = &v.bar;
 
-    let rects = tab_rects(v.w, tabs.len());
+    let rects = bx.tab_rects(v.w, tabs.len());
     if tabs.len() < 2 {
         // single tab: folder icon + "dir — process — cols×rows" after the lights
         let raw = tabs.first().map(|t| t.title.as_str()).unwrap_or("Terminal");
         let title = format!("{raw} — {}×{}", v.cols, v.rows);
-        let x0 = 84.0;
-        icons.draw(cv, "folder", (x0 + 9.0) * s, (TOOLBAR / 2.0) * s, 18.0 * s, [0xb4, 0x92, 0xf2], 1.0);
+        let x0 = (bx.x0() - 8.0).max(12.0);
+        icons.draw(cv, "folder", (x0 + 9.0) * s, (bx.top + TOOLBAR / 2.0) * s, 18.0 * s, [0xb4, 0x92, 0xf2], 1.0);
         let tpx = TITLE_PX * s;
-        let title = fit_text(fonts, &title, tpx, (v.w - x0 - 28.0 - 14.0) * s);
-        draw_text(cv, fonts, &title, (x0 + 25.0) * s, base + 0.5 * s, tpx, [0xc9, 0xc9, 0xcc], if v.activated { 1.0 } else { 0.55 }, true);
+        let title = fit_text(fonts, &title, tpx, (v.w - bx.room[1] - x0 - 28.0 - 14.0) * s);
+        draw_text(cv, fonts, &title, (x0 + 25.0) * s, base + 0.5 * s, tpx, if light { [0x30, 0x30, 0x34] } else { [0xc9, 0xc9, 0xcc] }, if v.activated { 1.0 } else { 0.55 }, true);
     }
     for (i, r) in rects.iter().enumerate() {
         let is_active = i == active;
         let hot = matches!(v.hover, Hover::Tab(j) | Hover::TabClose(j) if j == i);
         let (x, y, w, h) = (r.0 * s, r.1 * s, r.2 * s, r.3 * s);
-        cv.fill_round_rect(x, y, w, h, h / 2.0, [255, 255, 255], if is_active { 0.14 } else if hot { 0.08 } else { 0.035 });
+        cv.fill_round_rect(x, y, w, h, h / 2.0, wash, (if is_active { 0.14 } else if hot { 0.08 } else { 0.035 }) * wk);
         if is_active {
-            cv.stroke_round_rect(x, y, w, h, h / 2.0, s.max(1.0), [255, 255, 255], 0.16);
+            cv.stroke_round_rect(x, y, w, h, h / 2.0, s.max(1.0), wash, 0.16 * wk);
         }
         if is_active || hot {
             let (cx, cy) = (x + 13.0 * s, y + h / 2.0);
             if v.hover == Hover::TabClose(i) {
-                cv.fill_circle(cx, cy, 8.0 * s, [255, 255, 255], 0.16);
+                cv.fill_circle(cx, cy, 8.0 * s, wash, 0.16 * wk);
             }
-            icons.draw(cv, "x", cx, cy, 12.0 * s, theme::FG, 0.75);
+            icons.draw(cv, "x", cx, cy, 12.0 * s, theme::fg(), 0.75);
         }
         let title = fit_text(fonts, &tabs[i].title, ui_px, w - 52.0 * s);
         let tw = fonts.ui_width(&title, ui_px, false);
         let tx = x + 26.0 * s + (w - 26.0 * s - 12.0 * s - tw).max(0.0) / 2.0;
-        draw_text(cv, fonts, &title, tx, y + h / 2.0 + 4.5 * s, ui_px, theme::FG, if is_active { 0.95 } else { 0.6 }, false);
+        draw_text(cv, fonts, &title, tx, y + h / 2.0 + 4.5 * s, ui_px, theme::fg(), if is_active { 0.95 } else { 0.6 }, false);
     }
 
     // "+" button: a new tab (Ctrl+Shift+T does the same)
     {
-        let pr = plus_rect(v.w);
+        let pr = bx.plus_rect(v.w);
         let hot = v.hover == Hover::Plus;
-        cv.fill_circle((pr.0 + pr.2 / 2.0) * s, (pr.1 + pr.3 / 2.0) * s, pr.2 / 2.0 * s, [255, 255, 255], if hot { 0.16 } else { 0.07 });
-        icons.draw(cv, "plus", (pr.0 + pr.2 / 2.0) * s, (pr.1 + pr.3 / 2.0) * s, 16.0 * s, theme::FG, 0.85);
+        cv.fill_circle((pr.0 + pr.2 / 2.0) * s, (pr.1 + pr.3 / 2.0) * s, pr.2 / 2.0 * s, wash, (if hot { 0.16 } else { 0.07 }) * wk);
+        icons.draw(cv, "plus", (pr.0 + pr.2 / 2.0) * s, (pr.1 + pr.3 / 2.0) * s, 16.0 * s, theme::fg(), 0.85);
     }
 }
 
@@ -1394,8 +1487,8 @@ fn draw_box(cv: &mut Canvas, c: char, x: f32, y: f32, cw: f32, ch: f32, s: f32, 
 /// from the grid directly. `top` is the y of row 0 in `cv` (the grid starts below the toolbar, or elsewhere in a scratch picture).
 fn paint_grid(cv: &mut Canvas, fonts: &mut Fonts, tab: &Tab, v: &View, only: Option<i32>, top: f32) {
     let s = v.s;
-    let (cw, ch, baseline) = fonts.cell_metrics(FONT_PX * s);
-    let px = FONT_PX * s;
+    let (cw, ch, baseline) = fonts.cell_metrics(theme::font_px() * s);
+    let px = theme::font_px() * s;
     let (ox, oy) = (PAD_X * s, top);
 
     let term = tab.term.lock();
@@ -1435,7 +1528,7 @@ fn paint_grid(cv: &mut Canvas, fonts: &mut Fonts, tab: &Tab, v: &View, only: Opt
         }
         let mut draw_bg = inverse || !matches!(cell.bg, Color::Named(NamedColor::Background));
         if selection.is_some_and(|r| r.contains(point)) {
-            bg = SEL_BG;
+            bg = theme::sel();
             fg = [255, 255, 255];
             draw_bg = true;
         }
@@ -1470,7 +1563,7 @@ fn paint_grid(cv: &mut Canvas, fonts: &mut Fonts, tab: &Tab, v: &View, only: Opt
 
 /// Where the cursor is, when it is to be seen.
 fn cursor_cell(tab: &Tab, v: &View, fonts: &mut Fonts) -> Option<Cur> {
-    let (cw, ch, _) = fonts.cell_metrics(FONT_PX * v.s);
+    let (cw, ch, _) = fonts.cell_metrics(theme::font_px() * v.s);
     let term = tab.term.lock();
     let content = term.renderable_content();
     let cursor = content.cursor;
@@ -1480,13 +1573,13 @@ fn cursor_cell(tab: &Tab, v: &View, fonts: &mut Fonts) -> Option<Cur> {
     }
     let cell = &term.grid()[cursor.point];
     let wide = cell.flags.contains(Flags::WIDE_CHAR);
-    Some(Cur { x: PAD_X * v.s + cursor.point.column.0 as f32 * cw, y: (TOOLBAR + PAD_TOP) * v.s + row as f32 * ch, w: if wide { 2.0 * cw } else { cw }, shape: cursor.shape, c: cell.c, wide })
+    Some(Cur { x: PAD_X * v.s + cursor.point.column.0 as f32 * cw, y: (v.bar.end() + PAD_TOP) * v.s + row as f32 * ch, w: if wide { 2.0 * cw } else { cw }, shape: cursor.shape, c: cell.c, wide })
 }
 
 /// The cursor as a small picture (with a margin for the outline), cell sized, ready to be moved around.
 fn paint_cursor(fonts: &mut Fonts, cur: &Cur, v: &View) -> Pic {
     let s = v.s;
-    let (_, ch, baseline) = fonts.cell_metrics(FONT_PX * s);
+    let (_, ch, baseline) = fonts.cell_metrics(theme::font_px() * s);
     let m = (2.0 * s).ceil();
     let (pw, ph) = ((cur.w + 2.0 * m).ceil() as usize, (ch + 2.0 * m).ceil() as usize);
     let mut buf = vec![0u8; pw * ph * 4];
@@ -1496,16 +1589,16 @@ fn paint_cursor(fonts: &mut Fonts, cur: &Cur, v: &View) -> Pic {
         let (xi, yi, xe, ye) = (x.round() as i32, y.round() as i32, (x + cur.w).round() as i32, (y + ch).round() as i32);
         match (cur.shape, v.activated) {
             (CursorShape::Block, true) => {
-                cv.fill_rect(xi, yi, xe, ye, theme::CURSOR, 1.0);
+                cv.fill_rect(xi, yi, xe, ye, theme::cursor(), 1.0);
                 if cur.c != ' ' {
-                    if let Some(g) = fonts.mono_glyph(cur.c, Style::Regular, FONT_PX * s) {
-                        cv.glyph(&g, xi, (y + baseline).round() as i32, theme::BG, 1.0);
+                    if let Some(g) = fonts.mono_glyph(cur.c, Style::Regular, theme::font_px() * s) {
+                        cv.glyph(&g, xi, (y + baseline).round() as i32, theme::bg(), 1.0);
                     }
                 }
             }
-            (CursorShape::Underline, _) => cv.fill_rect(xi, ye - (2.0 * s) as i32, xe, ye, theme::CURSOR, 1.0),
-            (CursorShape::Beam, _) => cv.fill_rect(xi, yi, xi + (2.0 * s) as i32, ye, theme::CURSOR, 1.0),
-            _ => cv.stroke_round_rect(x, y, cur.w, ch, 2.0 * s, s.max(1.0), theme::CURSOR, 1.0),
+            (CursorShape::Underline, _) => cv.fill_rect(xi, ye - (2.0 * s) as i32, xe, ye, theme::cursor(), 1.0),
+            (CursorShape::Beam, _) => cv.fill_rect(xi, yi, xi + (2.0 * s) as i32, ye, theme::cursor(), 1.0),
+            _ => cv.stroke_round_rect(x, y, cur.w, ch, 2.0 * s, s.max(1.0), theme::cursor(), 1.0),
         }
     }
     // blended over the rows; a "window" picture would replace them (and punch the transparent margin through)
@@ -1518,10 +1611,14 @@ fn main() {
     alacritty_terminal::tty::setup_env();
 
     let (tx, inbox) = app::channel::<AppEvent>();
+    // the saved colour scheme, text size and opacity (the environment's opacity still wins, for tests)
+    let saved = settings::Settings::load();
+    theme::set_scheme(&saved.scheme);
+    theme::set_font_px(saved.font_px);
     let mut fonts = Fonts::load();
-    let (cw, ch, _) = fonts.cell_metrics(FONT_PX);
+    let (cw, ch, _) = fonts.cell_metrics(theme::font_px());
     let default_w = (DEFAULT_COLS * cw + 2.0 * PAD_X).ceil() as u32;
-    let default_h = (TOOLBAR + PAD_TOP + PAD_BOTTOM + DEFAULT_ROWS * ch).ceil() as u32;
+    let default_h = (HEADER + TOOLBAR + PAD_TOP + PAD_BOTTOM + DEFAULT_ROWS * ch).ceil() as u32;
     let mut term = Term {
         inbox,
         tx,
@@ -1555,7 +1652,9 @@ fn main() {
         buttons: 0,
         last_click: None,
         scroll_acc: 0.0,
-        alpha: std::env::var("MEMRIUM_TERM_OPACITY").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(DEFAULT_ALPHA).clamp(0.3, 1.0),
+        alpha: std::env::var("MEMRIUM_TERM_OPACITY").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(saved.opacity).clamp(0.3, 1.0),
+        bar: Bar { top: HEADER, room: [0.0; 2] },
+        settings: saved,
         want_title: None,
         want_drag: false,
         press_at: None,
