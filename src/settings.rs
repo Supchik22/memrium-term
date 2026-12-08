@@ -22,7 +22,7 @@ impl Default for Settings {
 
 impl Settings {
     fn path() -> std::path::PathBuf {
-        memrium_de::theme::config_dir().join("term.toml")
+        chebrium::paths::config_dir().join("term.toml")
     }
 
     /// The saved settings (the defaults when there are none or they cannot be read), clamped to what makes sense.
@@ -35,7 +35,7 @@ impl Settings {
 
     pub fn save(&self) {
         let path = Self::path();
-        let _ = std::fs::create_dir_all(memrium_de::theme::config_dir());
+        let _ = std::fs::create_dir_all(chebrium::paths::config_dir());
         if let Ok(text) = toml::to_string_pretty(self) {
             // written whole, then put in place: a reader never sees half a file
             let tmp = path.with_extension("toml.new");
