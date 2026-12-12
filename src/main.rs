@@ -5,7 +5,7 @@
 //! titlebar. The terminal paints its window itself and hands it to the runtime as translucent pictures, one band for
 //! the toolbar and one per text row: a row that did not change keeps its picture, so only the rows that moved are damaged.
 
-mod fonts;
+use chebrium::fonts;
 mod keys;
 mod peek;
 mod settings;
@@ -162,6 +162,8 @@ struct Term {
     cur_x: Spring,
     cur_y: Spring,
     /// the cursor was drawn last frame (it snaps to its place when it appears) and in which tab and layout
+    /// the followed scheme's change last painted
+    followed: usize,
     cur_seen: Option<(usize, Option<(usize, usize, usize, usize, u32, u32)>)>,
     cur_pic: Option<(CursorKey, Arc<Pic>)>,
     /// smooth scrolling: how far (in rows) the text still lags behind where the grid now has it; a spring brings it to 0
@@ -993,7 +995,7 @@ impl Term {
 impl app::App for Term {
     fn menus(&self) -> Vec<Menu> {
         let st = &self.settings;
-        let schemes = theme::SCHEMES.iter().enumerate().map(|(i, sc)| Item::new(100 + i as u32, sc.name).checked(sc.name == st.scheme)).collect();
+        let schemes = theme::names().enumerate().map(|(i, name)| Item::new(100 + i as u32, name).checked(name == st.scheme)).collect();
         let opacity = OPACITIES.iter().enumerate().map(|(i, (label, v))| Item::new(200 + i as u32, *label).checked((st.opacity - v).abs() < 0.01)).collect();
         vec![
             Menu::new("File", vec![Item::new(1, "New Tab").key("Ctrl+Shift+T"), Item::new(2, "Close Tab").key("Ctrl+Shift+W").enabled(!self.tabs.is_empty())]),
@@ -1022,8 +1024,8 @@ impl app::App for Term {
             21 => self.zoom(-1.0),
             22 => self.zoom(0.0),
             100..=199 => {
-                if let Some(sc) = theme::SCHEMES.get((id - 100) as usize) {
-                    self.settings.scheme = sc.name.to_string();
+                if let Some(name) = theme::names().nth((id - 100) as usize) {
+                    self.settings.scheme = name.to_string();
                     self.apply_settings();
                 }
             }
@@ -1043,11 +1045,19 @@ impl app::App for Term {
     }
 
     // the picture carries its own translucency: the shell frosts what is behind it
-    fn background(&self, _look: &chebrium::theme::Appearance) -> ([f32; 3], f32) {
+    fn background(&self, look: &chebrium::theme::Appearance) -> ([f32; 3], f32) {
+        theme::follow(look.accent, look.dark);
         ([0.0, 0.0, 0.0], 0.0)
     }
 
     fn tick(&mut self, host: &mut Host) {
+        // the desktop changed the colours of the followed scheme: paint everything anew
+        if self.settings.scheme == theme::FOLLOW && self.followed != theme::changes() {
+            self.followed = theme::changes();
+            self.layout = None;
+            self.cur_pic = None;
+            self.cur_seen = None;
+        }
         for ev in self.inbox.drain() {
             self.handle_event(ev);
         }
@@ -1635,6 +1645,7 @@ fn main() {
         bar_track: None,
         bar_held: false,
         cur_seen: None,
+        followed: 0,
         cur_pic: None,
         mods: Modifiers::default(),
         last_key_serial: 0,

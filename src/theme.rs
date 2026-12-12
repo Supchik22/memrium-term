@@ -2,6 +2,7 @@
 
 use chebrium::canvas::Rgb;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::Mutex;
 use alacritty_terminal::term::color::Colors;
 use alacritty_terminal::vte::ansi::{Color, NamedColor};
 
@@ -79,14 +80,51 @@ static CURRENT: AtomicUsize = AtomicUsize::new(0);
 /// The terminal text size in logical px, as f32 bits.
 static FONT: AtomicU32 = AtomicU32::new(0x4150_0000); // 13.0
 
+/// The scheme that follows the desktop: its background and text are the style's tones, its cursor the accent.
+pub const FOLLOW: &str = "Follow style";
+
+static FOLLOWED: Mutex<Option<([f32; 3], bool, &'static Scheme)>> = Mutex::new(None);
+/// Counts the followed scheme's changes, so the window knows to paint itself anew.
+static CHANGES: AtomicUsize = AtomicUsize::new(0);
+
+/// Tell the followed scheme the desktop's accent and whether it is dark.
+pub fn follow(accent: [f32; 3], dark: bool) {
+    let Ok(mut last) = FOLLOWED.lock() else { return };
+    if last.is_some_and(|(a, d, _)| a == accent && d == dark) {
+        return;
+    }
+    let t = chebrium::design::Tonal::new(accent, dark);
+    let rgb = |v: [f32; 3]| v.map(|x| (x * 255.0).round().clamp(0.0, 255.0) as u8);
+    let base = &SCHEMES[if dark { 0 } else { SCHEMES.len() - 1 }];
+    // (kept for as long as the program runs; the desktop's colours change rarely)
+    let made = Box::leak(Box::new(Scheme { name: FOLLOW, light: !dark, fg: rgb(t.on_surface), bg: rgb(t.surface), cursor: rgb(accent), sel: rgb(t.primary_container), ansi: base.ansi }));
+    *last = Some((accent, dark, made));
+    CHANGES.fetch_add(1, Ordering::Relaxed);
+}
+
+pub fn changes() -> usize {
+    CHANGES.load(Ordering::Relaxed)
+}
+
+/// The names to choose from.
+pub fn names() -> impl Iterator<Item = &'static str> {
+    SCHEMES.iter().map(|s| s.name).chain([FOLLOW])
+}
+
 pub fn set_scheme(name: &str) {
-    if let Some(i) = SCHEMES.iter().position(|s| s.name == name) {
+    if let Some(i) = names().position(|n| n == name) {
         CURRENT.store(i, Ordering::Relaxed);
     }
 }
 
 pub fn scheme() -> &'static Scheme {
-    &SCHEMES[CURRENT.load(Ordering::Relaxed).min(SCHEMES.len() - 1)]
+    let at = CURRENT.load(Ordering::Relaxed);
+    if at >= SCHEMES.len() {
+        if let Some((_, _, made)) = FOLLOWED.lock().ok().and_then(|f| *f) {
+            return made;
+        }
+    }
+    &SCHEMES[at.min(SCHEMES.len() - 1)]
 }
 
 pub fn fg() -> Rgb {
