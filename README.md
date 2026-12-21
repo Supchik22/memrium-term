@@ -1,3 +1,10 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="icon-dark.png">
+    <img src="icon.png" width="128" height="128" alt="memrium-term">
+  </picture>
+</p>
+
 # memrium-term
 
 A terminal emulator with a jelly-glass look, tabs and translucent chrome.
