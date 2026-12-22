@@ -8,6 +8,7 @@
 use chebrium::fonts;
 mod keys;
 mod peek;
+mod ptyloop;
 mod settings;
 mod tab;
 mod theme;
@@ -20,7 +21,7 @@ use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::TermMode;
 use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor, Rgb as VteRgb};
 use chebrium::canvas::{Canvas, Rgb};
-use chebrium::lucide;
+use chebrium::tabs::{CloseButton, Shape, TabEvent, TabSpec, TabStrip, TabStyle};
 use fonts::{Fonts, Style};
 use chebrium::appmenu::{Item, Menu};
 use chebrium::app::{self, Config, Decorations, Host, Inbox, KeyEvent, Keysym, Modifiers, Outbox, PointerEvt, PointerKind, Waker};
@@ -34,8 +35,6 @@ use tab::{AppEvent, Tab};
 
 /// the tab row: the tabs and the "+" button
 const TOOLBAR: f32 = 34.0;
-/// the header bar above it (the window's buttons and the menus) when the menus are in the window
-const HEADER: f32 = 38.0;
 /// the cursor's spring: stiff enough to keep up with typing, loose enough to overshoot a little
 const CURSOR_K: f32 = 650.0;
 const CURSOR_ZETA: f32 = 0.7;
@@ -47,8 +46,6 @@ const SLIDE_MAX: f32 = 4.0;
 const PAD_X: f32 = 12.0;
 const PAD_TOP: f32 = 6.0;
 const PAD_BOTTOM: f32 = 10.0;
-const UI_PX: f32 = 12.5;
-const TITLE_PX: f32 = 14.0;
 const RADIUS: f32 = 18.0;
 /// default window size in cells (like Terminal.app)
 const DEFAULT_COLS: f32 = 80.0;
@@ -67,6 +64,10 @@ const BTN_MIDDLE: u32 = 0x112;
 struct Bar {
     top: f32,
     room: [f32; 2],
+    /// the menus are folded into a three-dots button at the left of the tab row (the desktop has no menu bar for them)
+    dots: bool,
+    /// another desktop's window: the toolkit cuts the corners and draws the outline itself (at that desktop's radius)
+    foreign: bool,
 }
 
 impl Bar {
@@ -77,34 +78,14 @@ impl Bar {
 
     /// where the tabs start (right of the window's buttons when they sit at the left)
     fn x0(&self) -> f32 {
-        if self.room[0] > 0.0 { self.room[0] } else { 12.0 }
+        let x = if self.room[0] > 0.0 { self.room[0] } else { 12.0 };
+        if self.dots { x + 32.0 } else { x }
     }
 
-    fn plus_rect(&self, w: f32) -> (f32, f32, f32, f32) {
-        (w - self.room[1] - 12.0 - 26.0, self.top + (TOOLBAR - 26.0) / 2.0, 26.0, 26.0)
+    /// where the three-dots button sits
+    fn dots_x(&self) -> f32 {
+        if self.room[0] > 0.0 { self.room[0] } else { 8.0 }
     }
-
-    fn tab_rects(&self, w: f32, n: usize) -> Vec<(f32, f32, f32, f32)> {
-        if n < 2 {
-            return Vec::new();
-        }
-        let (x0, gap) = (self.x0(), 6.0);
-        let avail = w - self.room[1] - 52.0 - x0;
-        let tw = ((avail - gap * (n as f32 - 1.0)) / n as f32).clamp(70.0, 210.0);
-        (0..n).map(|i| (x0 + i as f32 * (tw + gap), self.top + (TOOLBAR - 24.0) / 2.0, tw, 24.0)).collect()
-    }
-}
-
-fn inside(p: (f32, f32), r: (f32, f32, f32, f32)) -> bool {
-    p.0 >= r.0 && p.0 <= r.0 + r.2 && p.1 >= r.1 && p.1 <= r.1 + r.3
-}
-
-#[derive(Clone, Copy, PartialEq, Debug)]
-enum Hover {
-    None,
-    Tab(usize),
-    TabClose(usize),
-    Plus,
 }
 
 // ------------------------------------------------------------------ app
@@ -126,13 +107,14 @@ struct Term {
     last_key_serial: u32,
 
     fonts: Fonts,
-    icons: Icons,
     tabs: Vec<Tab>,
+    /// the strip of tabs (the toolkit's widget), and whether the pointer was on one of them last frame
+    strip: TabStrip,
+    strip_used: bool,
     active: usize,
     next_id: u64,
 
     mouse: (f32, f32),
-    hover: Hover,
     /// a picture path under the pointer (underlined; a preview floats beside it), since when, and the previews
     peek: Peek,
     peek_hit: Option<Hit>,
@@ -400,23 +382,6 @@ impl Term {
 
     // ---- pointer helpers
 
-    fn hover_at(&self, p: (f32, f32)) -> Hover {
-        let w = self.width as f32;
-        // (the header bar and the window's buttons are the toolkit's, not this program's)
-        if p.1 > self.bar.end() || p.1 < self.bar.top {
-            return Hover::None;
-        }
-        if inside(p, self.bar.plus_rect(w)) {
-            return Hover::Plus;
-        }
-        for (i, r) in self.bar.tab_rects(w, self.tabs.len()).into_iter().enumerate() {
-            if inside(p, r) {
-                return if p.0 < r.0 + 26.0 { Hover::TabClose(i) } else { Hover::Tab(i) };
-            }
-        }
-        Hover::None
-    }
-
     /// Terminal cell under a logical position (physical-pixel based), with the side of the cell.
     fn cell_at(&mut self, p: (f32, f32)) -> Option<(Point, Side, usize, usize)> {
         let s = self.scale;
@@ -452,25 +417,21 @@ impl Term {
         self.tabs.get(self.active).is_some_and(|t| t.term.lock().mode().intersects(TermMode::MOUSE_MODE)) && !self.mods.shift
     }
 
-    fn press(&mut self, button: u32, serial: u32) {
+    fn press(&mut self, button: u32, _serial: u32) {
         let p = self.mouse;
         if p.1 <= self.bar.end() {
+            if button == BTN_MIDDLE {
+                if let Some(i) = self.strip.tab_at([p.0, p.1]) {
+                    self.close_tab(i);
+                }
+                return;
+            }
             if button != BTN_LEFT {
                 return;
             }
-            match self.hover_at(p) {
-                Hover::Plus => self.new_tab(),
-                Hover::Tab(i) => {
-                    self.active = i;
-                    self.update_title();
-                    self.schedule();
-                }
-                Hover::TabClose(i) => self.close_tab(i),
-                Hover::None => {
-                    // the window moves once the pointer really travels, so a click never shifts it
-                    self.press_at = Some(p);
-                    let _ = serial;
-                }
+            // the tabs and the "+" take the press themselves; on the empty strip the window moves once the pointer travels
+            if !self.strip_used {
+                self.press_at = Some(p);
             }
             return;
         }
@@ -552,11 +513,6 @@ impl Term {
                 self.want_drag = true;
             }
         }
-        let h = self.hover_at(p);
-        if h != self.hover {
-            self.hover = h;
-            self.schedule();
-        }
         if p.1 <= self.bar.end() {
             if self.peek_hit.take().is_some() {
                 self.schedule();
@@ -597,6 +553,14 @@ impl Term {
 
     fn scroll(&mut self, absolute: f64, discrete: i32) {
         self.peek_hit = None;
+        // Ctrl + wheel changes the text size, as in a browser (wheel up: bigger)
+        if self.mods.ctrl {
+            let up = if discrete != 0 { discrete < 0 } else { absolute < 0.0 };
+            if discrete != 0 || absolute != 0.0 {
+                self.zoom(if up { 1.0 } else { -1.0 });
+            }
+            return;
+        }
         let lines = if discrete != 0 { discrete as f64 } else { absolute / (theme::font_px() as f64 * 1.3) };
         self.scroll_acc += lines;
         let n = self.scroll_acc.trunc() as i32;
@@ -719,17 +683,67 @@ impl Term {
         let light = theme::scheme().light;
         ui.dark = !light;
         ui.ink = if light { [0.12; 3] } else { [0.95; 3] };
-        if self.bar.top > 0.0 {
-            let left = self.bar.x0();
-            let avail = (size[0] - self.bar.room[1] - left - 12.0).max(0.0);
+        if self.bar.dots {
             let menus = app::App::menus(self);
-            let w = chebrium::chrome::header_menus(ui, host, &menus, left, self.bar.top / 2.0, avail);
-            let used = ui.hit([left, 0.0, w, self.bar.top]);
-            chebrium::chrome::integrated(ui, host, size, self.bar.top, used);
+            chebrium::chrome::header_menus_icon(ui, host, &menus, self.bar.dots_x(), TOOLBAR / 2.0, 0.0, "ellipsis-vertical");
         } else {
-            // (this also closes a menu left open when the header row went away)
+            // (this also closes a menu left open when the button went away)
             chebrium::chrome::header_menus(ui, host, &[], 0.0, 0.0, 0.0);
-            chebrium::chrome::controls(ui, host, 0.0, size[0], TOOLBAR / 2.0, 1.0);
+        }
+        chebrium::chrome::controls(ui, host, 0.0, size[0], TOOLBAR / 2.0, 1.0);
+        ui.ink = ink;
+        ui.dark = dark;
+    }
+
+    /// The tabs and the "+" over the toolbar's picture, as the toolkit's strip: they glide, and a tab can be dragged.
+    fn draw_tabs(&mut self, ui: &mut chebrium::ui::Ui<'_>, size: [f32; 2], host: &mut Host) {
+        let (ink, dark) = (ui.ink, ui.dark);
+        let light = theme::scheme().light;
+        ui.dark = !light;
+        ui.ink = if light { [0.12; 3] } else { [0.95; 3] };
+        let names: Vec<String> = self.tabs.iter().map(|t| if t.title.is_empty() { "Terminal".to_string() } else { t.title.clone() }).collect();
+        let specs: Vec<TabSpec> = self.tabs.iter().zip(&names).map(|(t, n)| TabSpec::new(t.id, n).icon("terminal")).collect();
+        let st = &self.settings;
+        let bg = theme::bg();
+        let style = TabStyle {
+            shape: [Shape::Chrome, Shape::Pill, Shape::Underline, Shape::Flat][st.tab_shape.min(3) as usize],
+            close: [CloseButton::Hover, CloseButton::Always, CloseButton::Active, CloseButton::Never][st.tab_close.min(3) as usize],
+            glide: if st.tab_animate { 18.0 } else { 0.0 },
+            follow: if st.tab_animate { 38.0 } else { 0.0 },
+            ..TabStyle::default()
+        }
+        .page([bg[0] as f32 / 255.0, bg[1] as f32 / 255.0, bg[2] as f32 / 255.0], self.alpha);
+        let x = self.bar.x0();
+        let rect = [x, self.bar.top, (size[0] - self.bar.room[1] - 12.0 - x).max(60.0), TOOLBAR];
+        let out = self.strip.draw(ui, rect, &specs, self.active, &style);
+        self.strip_used = out.used;
+        host.redraw |= out.moving;
+        for e in out.events {
+            host.redraw = true;
+            match e {
+                TabEvent::Select(i) => {
+                    self.active = i.min(self.tabs.len().saturating_sub(1));
+                    self.update_title();
+                    self.schedule();
+                }
+                TabEvent::Close(i) => self.close_tab(i),
+                TabEvent::New => self.new_tab(),
+                TabEvent::Move { from, to } => {
+                    let t = self.tabs.remove(from);
+                    self.tabs.insert(to, t);
+                    self.active = if self.active == from {
+                        to
+                    } else if from < self.active && to >= self.active {
+                        self.active - 1
+                    } else if from > self.active && to <= self.active {
+                        self.active + 1
+                    } else {
+                        self.active
+                    };
+                    self.schedule();
+                }
+                TabEvent::Context(..) => {}
+            }
         }
         ui.ink = ink;
         ui.dark = dark;
@@ -817,12 +831,9 @@ impl Term {
             }
             self.bands = edges.windows(2).map(|e| Band { y0: e[0], y1: e[1], hash: u64::MAX, pic: None }).collect();
         }
-        let view = View { w: self.width as f32, s, activated: self.activated, hover: self.hover, alpha: self.alpha, cols, rows, bar: self.bar };
+        let view = View { w: self.width as f32, s, activated: self.activated, alpha: self.alpha, cols, rows, bar: self.bar };
         let mut chrome = Fnv::new();
-        chrome.write(format!("{:?}|{}|{}|{}|{}|{}", self.hover, self.activated, self.active, cols, rows, self.tabs.len()).as_bytes());
-        for t in &self.tabs {
-            chrome.write(t.title.as_bytes());
-        }
+        chrome.write(format!("{}|{}|{}", self.activated, cols, rows).as_bytes());
         let row_hashes = match self.tabs.get(self.active) {
             Some(tab) => grid_hashes(tab, rows),
             None => vec![0; rows],
@@ -839,22 +850,25 @@ impl Term {
             if self.bands[i].hash == hash || y1 <= y0 {
                 continue;
             }
+            let mut painted = hash;
             {
                 let mut cv = Canvas::new(&mut self.buf, pw, ph);
                 cv.set_clip([0, y0, pw as i32, y1]);
                 cv.clear_rect([0, y0, pw as i32, y1], theme::bg(), self.alpha);
                 if i == 0 {
-                    paint_chrome(&mut cv, &mut self.fonts, &mut self.icons, &self.tabs, self.active, &view);
+                    paint_chrome(&mut cv, &view);
                 } else if i <= rows {
                     if let Some(tab) = self.tabs.get(self.active) {
-                        paint_grid(&mut cv, &mut self.fonts, tab, &view, Some(i as i32 - 1), (self.bar.end() + PAD_TOP) * s);
+                        painted = paint_grid(&mut cv, &mut self.fonts, tab, &view, Some(i as i32 - 1), (self.bar.end() + PAD_TOP) * s);
                     }
                 }
-                window_edge(&mut cv, y0, y1, s);
+                if !view.bar.foreign {
+                    window_edge(&mut cv, y0, y1, s);
+                }
             }
             let data = self.buf[y0 as usize * pw * 4..y1 as usize * pw * 4].to_vec();
             self.bands[i].pic = Some(Arc::new(Pic::from_bgra_window(pw as u32, (y1 - y0) as u32, data)));
-            self.bands[i].hash = hash;
+            self.bands[i].hash = painted;
         }
     }
 
@@ -899,7 +913,7 @@ impl Term {
         let pw = (self.width as f32 * s).round() as usize;
         let hrow = ch.round().max(1.0) as usize;
         let oy = (self.bar.end() + PAD_TOP) * s;
-        let view = View { w: self.width as f32, s, activated: self.activated, hover: self.hover, alpha: self.alpha, cols: self.grid_dims().0, rows, bar: self.bar };
+        let view = View { w: self.width as f32, s, activated: self.activated, alpha: self.alpha, cols: self.grid_dims().0, rows, bar: self.bar };
         let Some(tab) = self.tabs.get(self.active) else { return };
         for j in 1..=(self.slide.x.abs().ceil() as i32) {
             // the text lags upwards (negative): rows come in from below, else from above
@@ -908,7 +922,7 @@ impl Term {
             {
                 let mut cv = Canvas::new(&mut buf, pw, hrow);
                 cv.clear_rect([0, 0, pw as i32, hrow as i32], theme::bg(), self.alpha);
-                paint_grid(&mut cv, &mut self.fonts, tab, &view, Some(r), oy + r as f32 * ch);
+                let _ = paint_grid(&mut cv, &mut self.fonts, tab, &view, Some(r), oy + r as f32 * ch);
             }
             let pic = Arc::new(Pic::from_bgra_window(pw as u32, hrow as u32, buf));
             let y = (oy + r as f32 * ch).round() / s + shift;
@@ -920,7 +934,7 @@ impl Term {
     fn draw_cursor(&mut self, ui: &mut chebrium::ui::Ui<'_>, dt: f32, host: &mut Host) {
         let s = self.scale;
         let (cols, rows) = self.grid_dims();
-        let view = View { w: self.width as f32, s, activated: self.activated, hover: self.hover, alpha: self.alpha, cols, rows, bar: self.bar };
+        let view = View { w: self.width as f32, s, activated: self.activated, alpha: self.alpha, cols, rows, bar: self.bar };
         let cur = match self.tabs.get(self.active) {
             Some(tab) => cursor_cell(tab, &view, &mut self.fonts),
             None => None,
@@ -997,6 +1011,11 @@ impl app::App for Term {
         let st = &self.settings;
         let schemes = theme::names().enumerate().map(|(i, name)| Item::new(100 + i as u32, name).checked(name == st.scheme)).collect();
         let opacity = OPACITIES.iter().enumerate().map(|(i, (label, v))| Item::new(200 + i as u32, *label).checked((st.opacity - v).abs() < 0.01)).collect();
+        let tabs_menu = vec![
+            Item::parent("Shape", ["Browser", "Pills", "Underline", "Flat"].iter().enumerate().map(|(i, n)| Item::new(300 + i as u32, *n).checked(st.tab_shape as usize == i)).collect()),
+            Item::parent("Close Button", ["On Hover", "Always", "Open Tab Only", "Never"].iter().enumerate().map(|(i, n)| Item::new(310 + i as u32, *n).checked(st.tab_close as usize == i)).collect()),
+            Item::new(320, "Animations").checked(st.tab_animate),
+        ];
         vec![
             Menu::new("File", vec![Item::new(1, "New Tab").key("Ctrl+Shift+T"), Item::new(2, "Close Tab").key("Ctrl+Shift+W").enabled(!self.tabs.is_empty())]),
             Menu::new("Edit", vec![Item::new(10, "Copy").key("Ctrl+Shift+C"), Item::new(11, "Paste").key("Ctrl+Shift+V")]),
@@ -1009,6 +1028,7 @@ impl app::App for Term {
                     Item::sep(),
                     Item::parent("Colour Scheme", schemes),
                     Item::parent("Opacity", opacity),
+                    Item::parent("Tabs", tabs_menu),
                 ],
             ),
         ]
@@ -1034,6 +1054,18 @@ impl app::App for Term {
                     self.settings.opacity = *v;
                     self.apply_settings();
                 }
+            }
+            300..=303 => {
+                self.settings.tab_shape = (id - 300) as u8;
+                self.settings.save();
+            }
+            310..=313 => {
+                self.settings.tab_close = (id - 310) as u8;
+                self.settings.save();
+            }
+            320 => {
+                self.settings.tab_animate = !self.settings.tab_animate;
+                self.settings.save();
             }
             _ => return,
         }
@@ -1075,6 +1107,10 @@ impl app::App for Term {
     fn raw_pointer(&mut self, event: &PointerEvt, mods: &Modifiers, host: &mut Host) -> bool {
         self.mods = *mods;
         let p = (event.pos[0], event.pos[1]);
+        // an open menu of the header is the toolkit's alone: its items lie over the text and must get the clicks
+        if host.strip.pop.is_some() {
+            return false;
+        }
         // a press in the header bar or on the window's buttons is the toolkit's (the menus, the buttons, dragging the window)
         let in_header = p.1 < self.bar.top;
         let in_buttons = p.1 <= self.bar.end() && (p.0 < self.bar.room[0] || p.0 > self.width as f32 - self.bar.room[1]);
@@ -1093,8 +1129,6 @@ impl app::App for Term {
                 widgets_too = true;
             }
             PointerKind::Leave => {
-                self.hover = Hover::None;
-                self.schedule();
                 widgets_too = true;
             }
             PointerKind::Press { button, .. } if button == BTN_LEFT && on_bar => {
@@ -1109,11 +1143,14 @@ impl app::App for Term {
                 self.mouse = p;
                 self.buttons |= 1;
                 self.press(button, serial);
+                widgets_too = p.1 <= self.bar.end();
             }
             PointerKind::Release { button } => {
                 self.mouse = p;
                 self.buttons = 0;
                 self.release(button);
+                // (a tab being dragged is let go wherever the pointer is)
+                widgets_too = p.1 <= self.bar.end() || self.strip.dragging();
             }
             PointerKind::Axis { dy, discrete_y, .. } => self.scroll(dy as f64, discrete_y),
         }
@@ -1137,7 +1174,7 @@ impl app::App for Term {
         let (w, h, s) = (size[0] as u32, size[1] as u32, host.scale.max(1.0));
         // the header bar is a row of its own when the menus are in the window (the desktop has no bar for them), and the
         // window's buttons take room at the left or the right as the desktop draws them
-        let bar = Bar { top: if host.menu_bar { 0.0 } else { HEADER }, room: chebrium::chrome::button_room(host) };
+        let bar = Bar { top: 0.0, room: chebrium::chrome::button_room(host), dots: !host.menu_bar, foreign: host.appearance.foreign };
         if bar != self.bar {
             self.bar = bar;
             self.layout = None;
@@ -1187,6 +1224,7 @@ impl app::App for Term {
             }
         }
         self.draw_peek(ui, host);
+        self.draw_tabs(ui, size, host);
         self.draw_header(ui, size, host);
         if !self.slide.at_rest() {
             host.redraw = true;
@@ -1201,7 +1239,6 @@ struct View {
     w: f32,
     s: f32,
     activated: bool,
-    hover: Hover,
     alpha: f32,
     cols: usize,
     rows: usize,
@@ -1217,51 +1254,13 @@ fn shell_quote(s: &str) -> String {
     }
 }
 
-fn draw_text(cv: &mut Canvas, fonts: &mut Fonts, text: &str, x: f32, baseline: f32, px: f32, color: Rgb, alpha: f32, bold: bool) -> f32 {
-    let face = fonts.ui_face(bold);
-    let mut pen = x;
-    for c in text.chars() {
-        let adv = face.font.advance(c, px);
-        let g = face.glyph(c, px);
-        cv.glyph(&g, pen.round() as i32, baseline.round() as i32, color, alpha);
-        pen += adv;
-    }
-    pen - x
-}
-
-fn fit_text(fonts: &mut Fonts, text: &str, px: f32, max_w: f32) -> String {
-    if fonts.ui_width(text, px, false) <= max_w {
-        return text.to_string();
-    }
-    let mut out: String = text.to_string();
-    while !out.is_empty() && fonts.ui_width(&format!("{out}…"), px, false) > max_w {
-        out.pop();
-    }
-    format!("{out}…")
-}
-
 fn lerp3(a: Rgb, b: Rgb, t: f32) -> Rgb {
     [(a[0] as f32 + (b[0] as f32 - a[0] as f32) * t) as u8, (a[1] as f32 + (b[1] as f32 - a[1] as f32) * t) as u8, (a[2] as f32 + (b[2] as f32 - a[2] as f32) * t) as u8]
 }
 
-/// Rasterised Lucide icons, cached per (icon, size, colour).
-#[derive(Default)]
-struct Icons {
-    cache: std::collections::HashMap<(u32, u32, Rgb), Vec<u8>>,
-}
-
-impl Icons {
-    /// Draw `name` centred on (cx, cy), `size` physical pixels square.
-    fn draw(&mut self, cv: &mut Canvas, name: &str, cx: f32, cy: f32, size: f32, color: Rgb, alpha: f32) {
-        let px = size.round().max(4.0) as u32;
-        let bitmap = self.cache.entry((lucide::id(name), px, color)).or_insert_with(|| lucide::rasterize(name, px, color));
-        cv.blit_premul((cx - px as f32 / 2.0).round() as i32, (cy - px as f32 / 2.0).round() as i32, px as usize, px as usize, bitmap, alpha);
-    }
-}
-
-/// The toolbar band: the header bar (when it is a row of its own), the strip, the tabs and the "+" button. The window's
-/// buttons and the menus are the toolkit's, drawn over this picture.
-fn paint_chrome(cv: &mut Canvas, fonts: &mut Fonts, icons: &mut Icons, tabs: &[Tab], active: usize, v: &View) {
+/// The toolbar band: the header bar (when it is a row of its own) and the strip behind the tabs. The tabs, the window's
+/// buttons and the menus are drawn over this picture by the toolkit.
+fn paint_chrome(cv: &mut Canvas, v: &View) {
     let s = v.s;
     let pw = cv.w as i32;
     let light = theme::scheme().light;
@@ -1270,64 +1269,16 @@ fn paint_chrome(cv: &mut Canvas, fonts: &mut Fonts, icons: &mut Icons, tabs: &[T
     let wk = if light { 0.6 } else { 1.0 };
     let (top, bar_h) = ((v.bar.top * s) as i32, (v.bar.end() * s) as i32);
 
-    // the strip: a slightly lighter band, like Terminal.app (a light scheme gets a light one)
-    let bar_alpha = (v.alpha + 0.04).min(1.0);
-    let (c0, c1): (Rgb, Rgb) = if light { ([0xee, 0xee, 0xf0], [0xe2, 0xe2, 0xe6]) } else { ([0x3c, 0x3c, 0x3e], [0x2b, 0x2b, 0x2d]) };
-    for y in 0..bar_h {
-        let t = y as f32 / bar_h as f32;
-        cv.fill_rect(0, y, pw, y + 1, lerp3(c0, c1, t), bar_alpha);
-    }
+    // the strip is one flat colour from the scheme: its own background lifted a little towards the wash
+    let bg = theme::bg();
+    let strip = lerp3(bg, wash, if light { 0.06 } else { 0.09 });
+    cv.fill_rect(0, 0, pw, bar_h, strip, (v.alpha + 0.06).min(1.0));
     // the header bar is a band of its own: a touch lighter, a hairline under it
     if top > 0 {
         cv.fill_rect(0, 0, pw, top, wash, if light { 0.03 } else { 0.05 });
         cv.fill_rect(0, top - (s as i32).max(1), pw, top, wash, 0.10 * wk);
     }
     cv.fill_rect(0, bar_h, pw, bar_h + (s as i32).max(1), [0, 0, 0], if light { 0.18 } else { 0.6 });
-
-    // ---- chrome
-    let ui_px = UI_PX * s;
-    let base = ((v.bar.top + TOOLBAR / 2.0) + 4.5) * s;
-    let bx = &v.bar;
-
-    let rects = bx.tab_rects(v.w, tabs.len());
-    if tabs.len() < 2 {
-        // single tab: folder icon + "dir — process — cols×rows" after the lights
-        let raw = tabs.first().map(|t| t.title.as_str()).unwrap_or("Terminal");
-        let title = format!("{raw} — {}×{}", v.cols, v.rows);
-        let x0 = (bx.x0() - 8.0).max(12.0);
-        icons.draw(cv, "folder", (x0 + 9.0) * s, (bx.top + TOOLBAR / 2.0) * s, 18.0 * s, [0xb4, 0x92, 0xf2], 1.0);
-        let tpx = TITLE_PX * s;
-        let title = fit_text(fonts, &title, tpx, (v.w - bx.room[1] - x0 - 28.0 - 14.0) * s);
-        draw_text(cv, fonts, &title, (x0 + 25.0) * s, base + 0.5 * s, tpx, if light { [0x30, 0x30, 0x34] } else { [0xc9, 0xc9, 0xcc] }, if v.activated { 1.0 } else { 0.55 }, true);
-    }
-    for (i, r) in rects.iter().enumerate() {
-        let is_active = i == active;
-        let hot = matches!(v.hover, Hover::Tab(j) | Hover::TabClose(j) if j == i);
-        let (x, y, w, h) = (r.0 * s, r.1 * s, r.2 * s, r.3 * s);
-        cv.fill_round_rect(x, y, w, h, h / 2.0, wash, (if is_active { 0.14 } else if hot { 0.08 } else { 0.035 }) * wk);
-        if is_active {
-            cv.stroke_round_rect(x, y, w, h, h / 2.0, s.max(1.0), wash, 0.16 * wk);
-        }
-        if is_active || hot {
-            let (cx, cy) = (x + 13.0 * s, y + h / 2.0);
-            if v.hover == Hover::TabClose(i) {
-                cv.fill_circle(cx, cy, 8.0 * s, wash, 0.16 * wk);
-            }
-            icons.draw(cv, "x", cx, cy, 12.0 * s, theme::fg(), 0.75);
-        }
-        let title = fit_text(fonts, &tabs[i].title, ui_px, w - 52.0 * s);
-        let tw = fonts.ui_width(&title, ui_px, false);
-        let tx = x + 26.0 * s + (w - 26.0 * s - 12.0 * s - tw).max(0.0) / 2.0;
-        draw_text(cv, fonts, &title, tx, y + h / 2.0 + 4.5 * s, ui_px, theme::fg(), if is_active { 0.95 } else { 0.6 }, false);
-    }
-
-    // "+" button: a new tab (Ctrl+Shift+T does the same)
-    {
-        let pr = bx.plus_rect(v.w);
-        let hot = v.hover == Hover::Plus;
-        cv.fill_circle((pr.0 + pr.2 / 2.0) * s, (pr.1 + pr.3 / 2.0) * s, pr.2 / 2.0 * s, wash, (if hot { 0.16 } else { 0.07 }) * wk);
-        icons.draw(cv, "plus", (pr.0 + pr.2 / 2.0) * s, (pr.1 + pr.3 / 2.0) * s, 16.0 * s, theme::fg(), 0.85);
-    }
 }
 
 /// The window's thin light border and rounded corners on the rows `y0..y1` (what `stroke_round_rect` and
@@ -1390,6 +1341,17 @@ impl Fnv {
     }
 }
 
+/// What one cell looks like, folded into its row's hash.
+fn hash_cell(h: &mut Fnv, cell: &alacritty_terminal::term::cell::Cell, point: Point, colors: &alacritty_terminal::term::color::Colors, selection: Option<alacritty_terminal::selection::SelectionRange>) {
+    let fg = theme::resolve_fg(cell.fg, colors, cell.flags.contains(Flags::BOLD) && !cell.flags.contains(Flags::INVERSE));
+    let bg = theme::resolve(cell.bg, colors);
+    h.word(cell.c as u64 | (cell.flags.bits() as u64) << 32);
+    h.word(u32::from_le_bytes([fg[0], fg[1], fg[2], 0]) as u64 | (u32::from_le_bytes([bg[0], bg[1], bg[2], matches!(cell.bg, Color::Named(NamedColor::Background)) as u8]) as u64) << 32);
+    if selection.is_some_and(|r| r.contains(point)) {
+        h.word(0x5e1ec7 ^ point.column.0 as u64);
+    }
+}
+
 /// What each visible row looks like, as a hash: its characters, colours, attributes, selection and cursor.
 fn grid_hashes(tab: &Tab, rows: usize) -> Vec<u64> {
     let mut hs: Vec<Fnv> = (0..rows).map(|_| Fnv::new()).collect();
@@ -1403,15 +1365,7 @@ fn grid_hashes(tab: &Tab, rows: usize) -> Vec<u64> {
         if row < 0 || row as usize >= hs.len() {
             continue;
         }
-        let cell = ind.cell;
-        let fg = theme::resolve_fg(cell.fg, colors, cell.flags.contains(Flags::BOLD));
-        let bg = theme::resolve(cell.bg, colors);
-        let h = &mut hs[row as usize];
-        h.word(cell.c as u64 | (cell.flags.bits() as u64) << 32);
-        h.word(u32::from_le_bytes([fg[0], fg[1], fg[2], 0]) as u64 | (u32::from_le_bytes([bg[0], bg[1], bg[2], matches!(cell.bg, Color::Named(NamedColor::Background)) as u8]) as u64) << 32);
-        if selection.is_some_and(|r| r.contains(ind.point)) {
-            h.word(0x5e1ec7 ^ ind.point.column.0 as u64);
-        }
+        hash_cell(&mut hs[row as usize], ind.cell, ind.point, colors, selection);
     }
     hs.iter().map(|h| h.finish()).collect()
 }
@@ -1495,7 +1449,9 @@ fn draw_box(cv: &mut Canvas, c: char, x: f32, y: f32, cw: f32, ch: f32, s: f32, 
 ///
 /// `only` may name a row beyond the grid (a line of the history sliding in, or of the screen sliding out): it is read
 /// from the grid directly. `top` is the y of row 0 in `cv` (the grid starts below the toolbar, or elsewhere in a scratch picture).
-fn paint_grid(cv: &mut Canvas, fonts: &mut Fonts, tab: &Tab, v: &View, only: Option<i32>, top: f32) {
+/// Paints the grid, or one row of it. Returns the hash of the row as it was read for painting (the grid is shared with the
+/// thread that reads the shell's output, so the hash taken before and the cells read now can differ: the band keeps this one).
+fn paint_grid(cv: &mut Canvas, fonts: &mut Fonts, tab: &Tab, v: &View, only: Option<i32>, top: f32) -> u64 {
     let s = v.s;
     let (cw, ch, baseline) = fonts.cell_metrics(theme::font_px() * s);
     let px = theme::font_px() * s;
@@ -1520,8 +1476,12 @@ fn paint_grid(cv: &mut Canvas, fonts: &mut Fonts, tab: &Tab, v: &View, only: Opt
         }
         _ => content.display_iter.map(|i| (i.point, i.cell)).collect(),
     };
+    let mut row_hash = Fnv::new();
     for (point, cell) in cells {
         let row = point.line.0 + off;
+        if only.is_some() {
+            hash_cell(&mut row_hash, cell, point, colors, selection);
+        }
         if only.is_some_and(|o| o != row) || cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
             continue;
         }
@@ -1530,7 +1490,8 @@ fn paint_grid(cv: &mut Canvas, fonts: &mut Fonts, tab: &Tab, v: &View, only: Opt
         let (x, y) = (ox + col * cw, oy + row as f32 * ch);
         let w = if wide { 2.0 * cw } else { cw };
 
-        let mut fg = theme::resolve_fg(cell.fg, colors, cell.flags.contains(Flags::BOLD));
+        // (bold brightens the text colour; under reverse video that colour becomes the background, which stays as it is, as in Alacritty)
+        let mut fg = theme::resolve_fg(cell.fg, colors, cell.flags.contains(Flags::BOLD) && !cell.flags.contains(Flags::INVERSE));
         let mut bg = theme::resolve(cell.bg, colors);
         let inverse = cell.flags.contains(Flags::INVERSE);
         if inverse {
@@ -1545,7 +1506,9 @@ fn paint_grid(cv: &mut Canvas, fonts: &mut Fonts, tab: &Tab, v: &View, only: Opt
         if cell.flags.contains(Flags::DIM) {
             fg = theme::dimmed(fg);
         }
-        if draw_bg {
+        // a concealed cell in reverse video (what `cmatrix` leaves after a resize) shows nothing at all
+        let concealed = cell.flags.contains(Flags::HIDDEN) && inverse;
+        if draw_bg && !concealed {
             cv.fill_rect(x.round() as i32, y.round() as i32, (x + w).round() as i32, (y + ch).round() as i32, bg, 0.94);
         }
         if cell.c != ' ' && !cell.flags.contains(Flags::HIDDEN) && !draw_box(cv, cell.c, x, y, w, ch, s, fg) {
@@ -1559,16 +1522,16 @@ fn paint_grid(cv: &mut Canvas, fonts: &mut Fonts, tab: &Tab, v: &View, only: Opt
                 cv.glyph(&g, x.round() as i32, (y + baseline).round() as i32, fg, 1.0);
             }
         }
-        if cell.flags.intersects(Flags::ALL_UNDERLINES) {
+        if cell.flags.intersects(Flags::ALL_UNDERLINES) && !concealed {
             let uy = (y + baseline + 2.0 * s).round() as i32;
             cv.fill_rect(x.round() as i32, uy, (x + w).round() as i32, uy + (s as i32).max(1), fg, 1.0);
         }
-        if cell.flags.contains(Flags::STRIKEOUT) {
+        if cell.flags.contains(Flags::STRIKEOUT) && !concealed {
             let sy = (y + ch * 0.5).round() as i32;
             cv.fill_rect(x.round() as i32, sy, (x + w).round() as i32, sy + (s as i32).max(1), fg, 1.0);
         }
     }
-
+    row_hash.finish()
 }
 
 /// Where the cursor is, when it is to be seen.
@@ -1628,7 +1591,7 @@ fn main() {
     let mut fonts = Fonts::load();
     let (cw, ch, _) = fonts.cell_metrics(theme::font_px());
     let default_w = (DEFAULT_COLS * cw + 2.0 * PAD_X).ceil() as u32;
-    let default_h = (HEADER + TOOLBAR + PAD_TOP + PAD_BOTTOM + DEFAULT_ROWS * ch).ceil() as u32;
+    let default_h = (TOOLBAR + PAD_TOP + PAD_BOTTOM + DEFAULT_ROWS * ch).ceil() as u32;
     let mut term = Term {
         inbox,
         tx,
@@ -1650,12 +1613,12 @@ fn main() {
         mods: Modifiers::default(),
         last_key_serial: 0,
         fonts,
-        icons: Icons::default(),
         tabs: Vec::new(),
+        strip: TabStrip::default(),
+        strip_used: false,
         active: 0,
         next_id: 0,
         mouse: (-1.0, -1.0),
-        hover: Hover::None,
         peek: Peek::default(),
         peek_hit: None,
         peek_since: Instant::now(),
@@ -1664,7 +1627,7 @@ fn main() {
         last_click: None,
         scroll_acc: 0.0,
         alpha: std::env::var("MEMRIUM_TERM_OPACITY").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(saved.opacity).clamp(0.3, 1.0),
-        bar: Bar { top: HEADER, room: [0.0; 2] },
+        bar: Bar { top: 0.0, room: [0.0; 2], dots: true, foreign: false },
         settings: saved,
         want_title: None,
         want_drag: false,

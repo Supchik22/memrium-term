@@ -12,11 +12,15 @@ pub struct Settings {
     pub font_px: f32,
     /// opacity of the window's body, 0.3..1 (lower lets the blurred desktop through)
     pub opacity: f32,
+    /// the tabs' look: shape 0..3 (browser, pills, underline, flat), close button 0..3 (hover, always, open tab, never), glide
+    pub tab_shape: u8,
+    pub tab_close: u8,
+    pub tab_animate: bool,
 }
 
 impl Default for Settings {
     fn default() -> Settings {
-        Settings { scheme: "Pro".into(), font_px: crate::theme::FONT_DEFAULT, opacity: 0.94 }
+        Settings { scheme: "Pro".into(), font_px: crate::theme::FONT_DEFAULT, opacity: 0.94, tab_shape: 0, tab_close: 0, tab_animate: true }
     }
 }
 
@@ -52,7 +56,7 @@ mod tests {
 
     #[test]
     fn settings_survive_a_round_trip_and_bad_values_are_clamped() {
-        let s = Settings { scheme: "Nord".into(), font_px: 15.0, opacity: 0.8 };
+        let s = Settings { scheme: "Nord".into(), font_px: 15.0, opacity: 0.8, tab_shape: 1, tab_close: 2, tab_animate: false };
         let back: Settings = toml::from_str(&toml::to_string_pretty(&s).unwrap()).unwrap();
         assert_eq!(back, s);
         // missing keys keep their defaults
