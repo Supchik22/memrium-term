@@ -1,8 +1,7 @@
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="icon-dark.png">
-    <img src="icon.png" width="128" height="128" alt="memrium-term">
-  </picture>
+  <img src="icon.png" width="128" height="128" alt="memrium-term, light icon">
+  &nbsp;&nbsp;
+  <img src="icon-dark.png" width="128" height="128" alt="memrium-term, dark icon">
 </p>
 
 # memrium-term
